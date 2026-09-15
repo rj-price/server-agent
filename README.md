@@ -142,3 +142,7 @@ uv run pytest
 
 The tests cover parsing, which statuses trigger an LLM call, the fallback when the LLM
 fails, the strict schema and message splitting. They make no network calls.
+
+## Licence
+
+[MIT](LICENSE)
