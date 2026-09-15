@@ -1,0 +1,91 @@
+{
+  "timestamp": "2026-09-15 06:53:45",
+  "hostname": "home-server",
+  "overall_status": "OK",
+  "warnings": [],
+  "criticals": [],
+  "load": {
+    "uptime_str": "0:58:45",
+    "uptime_seconds": 3525.06,
+    "load_1m": 0.57763671875,
+    "load_5m": 1.0546875,
+    "load_15m": 1.044921875,
+    "cpu_count": 12,
+    "load_perc_1m": 4.813639322916666
+  },
+  "cpu": {
+    "model": "Example CPU",
+    "cores": 6,
+    "threads": 12,
+    "usage_perc": 18.493150684931503
+  },
+  "memory": {
+    "ram_total": 16467787776.0,
+    "ram_used": 9457512448.0,
+    "ram_avail": 7010275328.0,
+    "ram_free": 237596672.0,
+    "ram_cached": 6322208768.0,
+    "ram_used_perc": 57.43037605684529,
+    "swap_total": 4294963200.0,
+    "swap_used": 175636480.0,
+    "swap_free": 4119326720.0,
+    "swap_used_perc": 4.089359368667001
+  },
+  "failed_units": [],
+  "updates": {
+    "total_updates": 0,
+    "security_updates": 0,
+    "reboot_required": false,
+    "reboot_packages": []
+  },
+  "temperatures": {
+    "cpu_package_temp": 52.0
+  },
+  "disks": [
+    {
+      "filesystem": "/dev/sda1",
+      "type": "ext4",
+      "mount": "/",
+      "total": 227077218304.0,
+      "used": 141156638720.0,
+      "avail": 75556409344.0,
+      "used_perc": 62.16239558255744
+    }
+  ],
+  "docker": {
+    "counts": {
+      "total": 3,
+      "running": 2,
+      "exited": 1,
+      "unhealthy": 0,
+      "other": 0
+    },
+    "containers": [
+      {
+        "name": "web",
+        "image": "nginx:latest",
+        "state": "running",
+        "status": "Up 2 hours (healthy)",
+        "health": "healthy"
+      },
+      {
+        "name": "db",
+        "image": "postgres:16",
+        "state": "running",
+        "status": "Up 2 hours (healthy)",
+        "health": "healthy"
+      },
+      {
+        "name": "worker",
+        "image": "example/worker:latest",
+        "state": "exited",
+        "status": "Exited (0) 3 hours ago",
+        "health": "none"
+      }
+    ]
+  },
+  "backups": {
+    "backup_mount_ok": true,
+    "media_mount_ok": true
+  }
+}
