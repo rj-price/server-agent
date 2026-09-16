@@ -5,7 +5,7 @@ to diagnose critical problems.
 
 ## Flow
 
-1. Run `~/bin/server-health --json` and parse the output into a pydantic `HealthReport`.
+1. Run `bin/server-health --json` and parse the output into a pydantic `HealthReport`.
 2. Pick a path based on `overall_status`:
    - **OK:** send a short summary to Telegram (the same fields as the login summary). No LLM call.
    - **WARNING:** send the summary plus the list of warnings. No LLM call.
@@ -54,7 +54,7 @@ tests/          fixtures and unit tests for parsing, routing and formatting
 | `OPENROUTER_MODEL` | Default `google/gemini-2.5-flash` |
 | `TELEGRAM_BOT_TOKEN` | From @BotFather `/newbot` |
 | `TELEGRAM_CHAT_ID` | Message the bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` |
-| `SERVER_HEALTH_CMD` | Default `/home/jp-admin/bin/server-health` |
+| `SERVER_HEALTH_CMD` | Default `bin/server-health` in the repo |
 
 ## Scheduling
 

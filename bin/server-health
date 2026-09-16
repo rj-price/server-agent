@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""
+Server Health & Vitals Monitor for Home Server (192.168.1.100)
+Author: Jordan & Antigravity
+Inspects hardware sensors, temperatures, CPU load, memory, physical disks, Docker containers,
+process resource utilisation, system backups, last login details, and available package updates.
+"""
+
+import sys
+import os
+import time
+import socket
+import shutil
+import json
+import argparse
+import subprocess
+import re
+from datetime import datetime, timedelta
+from typing import Dict, List, Any, Optional, Tuple
+
+# --- ANSI Styling (UK English) ---
+class Colours:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    ITALIC = "\033[3m"
+    UNDERLINE = "\033[4m"
+    
+    # Foreground
+    BLACK = "\033[30m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    MAGENTA = "\033[35m"
+    CYAN = "\033[36m"
+    WHITE = "\033[37m"
+    
+    # Bright Foreground
+    BRIGHT_BLACK = "\033[90m"
+    BRIGHT_RED = "\033[91m"
+    BRIGHT_GREEN = "\033[92m"
+    BRIGHT_YELLOW = "\033[93m"
+    BRIGHT_BLUE = "\033[94m"
+    BRIGHT_MAGENTA = "\033[95m"
+    BRIGHT_CYAN = "\033[96m"
+    BRIGHT_WHITE = "\033[97m"
+    
+    # Background
+    BG_RED = "\033[41m"
+    BG_GREEN = "\033[42m"
+    BG_YELLOW = "\033[43m"
+    BG_BLUE = "\033[44m"
+
+def disable_colours():
+    for attr in dir(Colours):
+        if not attr.startswith("__"):
+            setattr(Colours, attr, "")
+
+# --- Helper Formatting ---
+def format_bytes(bytes_val: float) -> str:
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"]:
+        if abs(bytes_val) < 1024.0:
+            return f"{bytes_val:3.1f} {unit}"
+        bytes_val /= 1024.0
+    return f"{bytes_val:.1f} PiB"
+
+def progress_bar(percent: float, width: int = 20, warn_thresh: float = 80.0, crit_thresh: float = 90.0) -> str:
+    percent = max(0.0, min(100.0, percent))
+    filled_len = int(round(width * percent / 100))
+    bar = "█" * filled_len + "░" * (width - filled_len)
+    
+    if percent >= crit_thresh:
+        col = Colours.BRIGHT_RED
+    elif percent >= warn_thresh:
+        col = Colours.BRIGHT_YELLOW
+    else:
+        col = Colours.BRIGHT_GREEN
+        
+    return f"{col}[{bar}]{Colours.RESET} {percent:5.1f}%"
+
+def status_badge(level: str, text: Optional[str] = None) -> str:
+    level = level.upper()
+    if level == "OK":
+        label = text or "OK"
+        return f"{Colours.BRIGHT_GREEN}✔ [{label}]{Colours.RESET}"
+    elif level in ("WARN", "WARNING"):
+        label = text or "WARN"
+        return f"{Colours.BRIGHT_YELLOW}⚠ [{label}]{Colours.RESET}"
+    elif level in ("CRIT", "CRITICAL", "ERROR"):
+        label = text or "CRIT"
+        return f"{Colours.BRIGHT_RED}✖ [{label}]{Colours.RESET}"
+    else:
+        label = text or "INFO"
+        return f"{Colours.BRIGHT_CYAN}ℹ [{label}]{Colours.RESET}"
+
+# --- Metric Collectors ---
+
+def get_uptime_and_load() -> Dict[str, Any]:
+    try:
+        with open("/proc/uptime", "r") as f:
+            uptime_seconds = float(f.readline().split()[0])
+            uptime_str = str(timedelta(seconds=int(uptime_seconds)))
+    except Exception:
+        uptime_seconds = 0
+        uptime_str = "Unknown"
+        
+    load1, load5, load15 = os.getloadavg()
+    cpu_count = os.cpu_count() or 1
+    
+    return {
+        "uptime_str": uptime_str,
+        "uptime_seconds": uptime_seconds,
+        "load_1m": load1,
+        "load_5m": load5,
+        "load_15m": load15,
+        "cpu_count": cpu_count,
+        "load_perc_1m": (load1 / cpu_count) * 100
+    }
+
+def get_cpu_info() -> Dict[str, Any]:
+    model = "Unknown CPU"
+    cores = 0
+    threads = os.cpu_count() or 1
+    try:
+        with open("/proc/cpuinfo", "r") as f:
+            for line in f:
+                if "model name" in line:
+                    model = line.split(":", 1)[1].strip()
+                elif "cpu cores" in line:
+                    cores = int(line.split(":", 1)[1].strip())
+    except Exception:
+        pass
+        
+    def read_stat():
+        with open("/proc/stat", "r") as f:
+            fields = [float(x) for x in f.readline().strip().split()[1:]]
+            idle = fields[3] + fields[4]
+            total = sum(fields)
+            return idle, total
+
+    try:
+        idle1, total1 = read_stat()
+        time.sleep(0.12)
+        idle2, total2 = read_stat()
+        idle_delta = idle2 - idle1
+        total_delta = total2 - total1
+        cpu_usage = 100.0 * (1.0 - (idle_delta / total_delta)) if total_delta > 0 else 0.0
+    except Exception:
+        cpu_usage = 0.0
+
+    return {
+        "model": model,
+        "cores": cores,
+        "threads": threads,
+        "usage_perc": max(0.0, min(100.0, cpu_usage))
+    }
+
+def get_temperatures_and_fans() -> Dict[str, Any]:
+    result = {
+        "cpu_package_temp": None,
+        "core_temps": [],
+        "nvme_temp": None,
+        "pch_temp": None,
+        "fan_rpm": None,
+        "fan_max": None,
+        "all_sensors": {}
+    }
+    
+    try:
+        proc = subprocess.run(["sensors", "-j"], capture_output=True, text=True, timeout=2)
+        if proc.returncode == 0 and proc.stdout.strip():
+            clean_json = re.sub(r"ERROR:[^\n]*\n", "", proc.stdout)
+            data = json.loads(clean_json)
+            result["all_sensors"] = data
+            
+            for chip, contents in data.items():
+                if "coretemp" in chip:
+                    for key, val in contents.items():
+                        if isinstance(val, dict):
+                            if "Package id" in key and "temp1_input" in val:
+                                result["cpu_package_temp"] = val["temp1_input"]
+                            elif "Core" in key:
+                                for k, v in val.items():
+                                    if k.endswith("_input") and isinstance(v, (int, float)):
+                                        result["core_temps"].append(v)
+                                        
+                elif "dell_smm" in chip:
+                    if "fan1" in contents and isinstance(contents["fan1"], dict):
+                        result["fan_rpm"] = contents["fan1"].get("fan1_input")
+                        result["fan_max"] = contents["fan1"].get("fan1_max", 3230)
+                        
+                elif "nvme" in chip:
+                    if "Composite" in contents and isinstance(contents["Composite"], dict):
+                        result["nvme_temp"] = contents["Composite"].get("temp1_input")
+                        
+                elif "pch" in chip:
+                    if "temp1" in contents and isinstance(contents["temp1"], dict):
+                        result["pch_temp"] = contents["temp1"].get("temp1_input")
+                        
+    except Exception:
+        try:
+            with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
+                result["cpu_package_temp"] = float(f.read().strip()) / 1000.0
+        except Exception:
+            pass
+            
+    return result
+
+def get_memory_info() -> Dict[str, Any]:
+    meminfo = {}
+    try:
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) == 2:
+                    key = parts[0].strip()
+                    val_parts = parts[1].strip().split()
+                    val_kb = float(val_parts[0])
+                    meminfo[key] = val_kb * 1024
+    except Exception:
+        pass
+        
+    total = meminfo.get("MemTotal", 0)
+    free = meminfo.get("MemFree", 0)
+    avail = meminfo.get("MemAvailable", free)
+    buffers = meminfo.get("Buffers", 0)
+    cached = meminfo.get("Cached", 0)
+    used = total - avail if total > 0 else 0
+    used_perc = (used / total) * 100 if total > 0 else 0
+    
+    swap_total = meminfo.get("SwapTotal", 0)
+    swap_free = meminfo.get("SwapFree", 0)
+    swap_used = swap_total - swap_free if swap_total > 0 else 0
+    swap_perc = (swap_used / swap_total) * 100 if swap_total > 0 else 0
+    
+    return {
+        "ram_total": total,
+        "ram_used": used,
+        "ram_avail": avail,
+        "ram_free": free,
+        "ram_cached": cached + buffers,
+        "ram_used_perc": used_perc,
+        "swap_total": swap_total,
+        "swap_used": swap_used,
+        "swap_free": swap_free,
+        "swap_used_perc": swap_perc
+    }
+
+def get_disk_info() -> List[Dict[str, Any]]:
+    disks = []
+    seen_mounts = set()
+    try:
+        proc = subprocess.run(["df", "-B1", "-T"], capture_output=True, text=True, timeout=2)
+        if proc.returncode == 0:
+            lines = proc.stdout.strip().splitlines()[1:]
+            for line in lines:
+                parts = line.split()
+                if len(parts) < 7:
+                    continue
+                fs, fstype, total_b, used_b, avail_b, use_pct, mount = (
+                    parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]
+                )
+                
+                if fstype in ("tmpfs", "devtmpfs", "squashfs", "overlay", "efivarfs") or fs.startswith("/dev/loop"):
+                    continue
+                if mount.startswith("/snap") or mount.startswith("/run"):
+                    continue
+                if mount in seen_mounts:
+                    continue
+                seen_mounts.add(mount)
+                
+                try:
+                    tot = float(total_b)
+                    usd = float(used_b)
+                    avl = float(avail_b)
+                    pct = (usd / tot) * 100 if tot > 0 else 0
+                except ValueError:
+                    continue
+                    
+                disks.append({
+                    "filesystem": fs,
+                    "type": fstype,
+                    "mount": mount,
+                    "total": tot,
+                    "used": usd,
+                    "avail": avl,
+                    "used_perc": pct
+                })
+    except Exception:
+        pass
+        
+    return sorted(disks, key=lambda x: x["mount"])
+
+def get_docker_containers() -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    containers = []
+    stats_map = {}
+    
+    try:
+        proc_stats = subprocess.run(
+            ["docker", "stats", "--no-stream", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=4
+        )
+        if proc_stats.returncode == 0:
+            for line in proc_stats.stdout.strip().splitlines():
+                if line.strip():
+                    try:
+                        s = json.loads(line)
+                        name = s.get("Name", "")
+                        stats_map[name] = {
+                            "cpu_perc": s.get("CPUPerc", "0.0%"),
+                            "mem_usage": s.get("MemUsage", "0B / 0B"),
+                            "mem_perc": s.get("MemPerc", "0.0%"),
+                            "net_io": s.get("NetIO", "0B / 0B"),
+                            "block_io": s.get("BlockIO", "0B / 0B"),
+                            "pids": s.get("PIDs", "0")
+                        }
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    counts = {"total": 0, "running": 0, "exited": 0, "unhealthy": 0, "other": 0}
+    try:
+        proc_ps = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=3
+        )
+        if proc_ps.returncode == 0:
+            for line in proc_ps.stdout.strip().splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    c = json.loads(line)
+                    counts["total"] += 1
+                    name = c.get("Names", "unknown")
+                    state = c.get("State", "").lower()
+                    status = c.get("Status", "")
+                    ports = c.get("Ports", "")
+                    
+                    clean_ports = []
+                    for port_entry in ports.split(", "):
+                        if "->" in port_entry:
+                            match = re.search(r"(\d+)->(\d+)", port_entry)
+                            if match:
+                                host_p, cont_p = match.groups()
+                                formatted = f":{host_p}→{cont_p}"
+                                if formatted not in clean_ports:
+                                    clean_ports.append(formatted)
+                    ports_str = " ".join(clean_ports) if clean_ports else (ports if len(ports) < 25 else ports[:22] + "...")
+
+                    health_status = "none"
+                    if "(healthy)" in status.lower():
+                        health_status = "healthy"
+                    elif "(unhealthy)" in status.lower():
+                        health_status = "unhealthy"
+                        counts["unhealthy"] += 1
+                    elif "(health: starting)" in status.lower():
+                        health_status = "starting"
+
+                    if state == "running":
+                        counts["running"] += 1
+                    elif state in ("exited", "dead"):
+                        counts["exited"] += 1
+                    else:
+                        counts["other"] += 1
+
+                    stat_data = stats_map.get(name, {
+                        "cpu_perc": "-",
+                        "mem_usage": "-",
+                        "mem_perc": "-",
+                        "net_io": "-",
+                        "pids": "-"
+                    })
+
+                    containers.append({
+                        "id": c.get("ID", "")[:10],
+                        "name": name,
+                        "image": c.get("Image", ""),
+                        "state": state,
+                        "status": status,
+                        "health": health_status,
+                        "ports": ports_str,
+                        "cpu_perc": stat_data["cpu_perc"],
+                        "mem_usage": stat_data["mem_usage"],
+                        "mem_perc": stat_data["mem_perc"],
+                        "pids": stat_data.get("pids", "-")
+                    })
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    return sorted(containers, key=lambda x: (x["state"] != "running", x["name"])), counts
+
+def get_top_processes(count: int = 5) -> Dict[str, List[Dict[str, str]]]:
+    top_cpu = []
+    top_mem = []
+    
+    try:
+        proc_cpu = subprocess.run(
+            ["ps", "-eo", "pid,user,%cpu,%mem,comm,args", "--sort=-%cpu"],
+            capture_output=True, text=True, timeout=2
+        )
+        if proc_cpu.returncode == 0:
+            lines = proc_cpu.stdout.strip().splitlines()[1:count+1]
+            for line in lines:
+                parts = line.split(maxsplit=5)
+                if len(parts) >= 6:
+                    pid, user, cpu_p, mem_p, comm, args = parts
+                    cmd = args if len(args) <= 45 else args[:42] + "..."
+                    top_cpu.append({
+                        "pid": pid, "user": user, "cpu": cpu_p, "mem": mem_p, "command": cmd
+                    })
+
+        proc_mem = subprocess.run(
+            ["ps", "-eo", "pid,user,%cpu,%mem,comm,args", "--sort=-%mem"],
+            capture_output=True, text=True, timeout=2
+        )
+        if proc_mem.returncode == 0:
+            lines = proc_mem.stdout.strip().splitlines()[1:count+1]
+            for line in lines:
+                parts = line.split(maxsplit=5)
+                if len(parts) >= 6:
+                    pid, user, cpu_p, mem_p, comm, args = parts
+                    cmd = args if len(args) <= 45 else args[:42] + "..."
+                    top_mem.append({
+                        "pid": pid, "user": user, "cpu": cpu_p, "mem": mem_p, "command": cmd
+                    })
+    except Exception:
+        pass
+
+    return {"cpu": top_cpu, "mem": top_mem}
+
+def get_systemd_failed() -> List[str]:
+    failed = []
+    try:
+        proc = subprocess.run(["systemctl", "--failed", "--no-legend", "--plain"], capture_output=True, text=True, timeout=2)
+        if proc.returncode == 0:
+            for line in proc.stdout.strip().splitlines():
+                if line.strip():
+                    failed.append(line.split()[0])
+    except Exception:
+        pass
+    return failed
+
+def get_network_info() -> Dict[str, Any]:
+    local_ip = "127.0.0.1"
+    primary_interface = "unknown"
+    internet_ok = False
+    gateway_ip = "unknown"
+    rx_bytes = 0
+    tx_bytes = 0
+    
+    try:
+        proc = subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True, text=True, timeout=1)
+        if proc.returncode == 0:
+            parts = proc.stdout.split()
+            if "src" in parts:
+                local_ip = parts[parts.index("src") + 1]
+            if "dev" in parts:
+                primary_interface = parts[parts.index("dev") + 1]
+            if "via" in parts:
+                gateway_ip = parts[parts.index("via") + 1]
+    except Exception:
+        pass
+
+    try:
+        with open("/proc/net/dev", "r") as f:
+            for line in f:
+                if ":" in line:
+                    iface, stats = line.split(":", 1)
+                    iface = iface.strip()
+                    if iface == primary_interface:
+                        fields = stats.split()
+                        rx_bytes = float(fields[0])
+                        tx_bytes = float(fields[8])
+    except Exception:
+        pass
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        sock.connect(("1.1.1.1", 53))
+        sock.close()
+        internet_ok = True
+    except Exception:
+        internet_ok = False
+
+    return {
+        "local_ip": local_ip,
+        "interface": primary_interface,
+        "gateway": gateway_ip,
+        "rx_bytes": rx_bytes,
+        "tx_bytes": tx_bytes,
+        "internet_connected": internet_ok
+    }
+
+def get_backup_status() -> Dict[str, Any]:
+    status = {
+        "backup_mount_ok": os.path.ismount("/mnt/backup"),
+        "media_mount_ok": os.path.ismount("/mnt/media"),
+        "recent_mc_backup": "Unknown",
+        "recent_mc_backup_ok": False
+    }
+    
+    log_file = "/home/jp-admin/backup_log.log"
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r") as f:
+                lines = f.readlines()[-15:]
+                for line in reversed(lines):
+                    if "Backup successful:" in line:
+                        status["recent_mc_backup"] = line.strip().replace("Backup successful: ", "")
+                        status["recent_mc_backup_ok"] = True
+                        break
+                    elif "ERROR: Backup failed" in line:
+                        status["recent_mc_backup"] = line.strip()
+                        status["recent_mc_backup_ok"] = False
+                        break
+        except Exception:
+            pass
+            
+    return status
+
+def get_login_info() -> Dict[str, Any]:
+    active_sessions = []
+    prev_logins = []
+    
+    try:
+        proc = subprocess.run(["last", "-n", "15", "-F"], capture_output=True, text=True, timeout=2)
+        if proc.returncode == 0:
+            pattern = re.compile(
+                r"^(\S+)\s+(\S+)\s+(\S+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+\d{2}:\d{2}(?::\d{2})?\s+\d{4})\s*(?:-\s*([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+\d{2}:\d{2}(?::\d{2})?\s+\d{4})|still logged in)\s*(?:\(([^)]+)\))?"
+            )
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if not line or line.startswith("wtmp begins") or line.startswith("reboot "):
+                    continue
+                m = pattern.match(line)
+                if m:
+                    user, tty, host, start_time, end_time, duration = m.groups()
+                    is_active = "still logged in" in line
+                    entry = {
+                        "user": user,
+                        "tty": tty,
+                        "host": host,
+                        "start_time": start_time,
+                        "end_time": end_time or ("Active" if is_active else "N/A"),
+                        "duration": duration or ("Current" if is_active else "N/A"),
+                        "is_active": is_active
+                    }
+                    if is_active:
+                        active_sessions.append(entry)
+                    else:
+                        prev_logins.append(entry)
+    except Exception:
+        pass
+        
+    last_prev = prev_logins[0] if prev_logins else None
+    
+    return {
+        "active_sessions_count": len(active_sessions),
+        "active_sessions": active_sessions,
+        "last_previous_login": last_prev,
+        "recent_history": prev_logins[:3]
+    }
+
+def get_package_updates() -> Dict[str, Any]:
+    total_updates = 0
+    security_updates = 0
+    reboot_required = os.path.exists("/var/run/reboot-required")
+    reboot_packages = []
+    
+    if reboot_required and os.path.exists("/var/run/reboot-required.pkgs"):
+        try:
+            with open("/var/run/reboot-required.pkgs", "r") as f:
+                reboot_packages = [line.strip() for line in f if line.strip()]
+        except Exception:
+            pass
+
+    # 1. Try apt-check
+    apt_check_bin = "/usr/lib/update-notifier/apt-check"
+    found = False
+    if os.path.exists(apt_check_bin):
+        try:
+            proc = subprocess.run([apt_check_bin], capture_output=True, text=True, timeout=2)
+            out = proc.stderr.strip() if proc.stderr.strip() else proc.stdout.strip()
+            if ";" in out:
+                parts = out.split(";")
+                total_updates = int(parts[0])
+                security_updates = int(parts[1])
+                found = True
+        except Exception:
+            pass
+
+    # 2. Fallback to /var/lib/update-notifier/updates-available
+    if not found and os.path.exists("/var/lib/update-notifier/updates-available"):
+        try:
+            with open("/var/lib/update-notifier/updates-available", "r") as f:
+                content = f.read()
+                m_total = re.search(r"(\d+)\s+updates can be applied", content)
+                m_sec = re.search(r"(\d+)\s+additional security updates", content)
+                if m_total:
+                    total_updates = int(m_total.group(1))
+                if m_sec:
+                    security_updates = int(m_sec.group(1))
+        except Exception:
+            pass
+
+    return {
+        "total_updates": total_updates,
+        "security_updates": security_updates,
+        "reboot_required": reboot_required,
+        "reboot_packages": reboot_packages
+    }
+
+# --- Health Evaluation & Aggregation ---
+
+def evaluate_health() -> Dict[str, Any]:
+    load_data = get_uptime_and_load()
+    cpu_data = get_cpu_info()
+    temp_data = get_temperatures_and_fans()
+    mem_data = get_memory_info()
+    disk_data = get_disk_info()
+    containers, cont_counts = get_docker_containers()
+    top_procs = get_top_processes(5)
+    failed_units = get_systemd_failed()
+    net_data = get_network_info()
+    backup_data = get_backup_status()
+    login_data = get_login_info()
+    update_data = get_package_updates()
+    
+    warnings = []
+    criticals = []
+    
+    # 1. CPU Load
+    if load_data["load_1m"] > (load_data["cpu_count"] * 1.5):
+        criticals.append(f"High CPU 1m load average: {load_data['load_1m']:.2f} (Core count: {load_data['cpu_count']})")
+    elif load_data["load_1m"] > (load_data["cpu_count"] * 0.9):
+        warnings.append(f"Elevated CPU 1m load average: {load_data['load_1m']:.2f} (Core count: {load_data['cpu_count']})")
+        
+    # 2. Temperature
+    pkg_temp = temp_data["cpu_package_temp"]
+    if pkg_temp:
+        if pkg_temp >= 85.0:
+            criticals.append(f"Critical CPU temperature: {pkg_temp:.1f}°C")
+        elif pkg_temp >= 72.0:
+            warnings.append(f"Elevated CPU temperature: {pkg_temp:.1f}°C")
+            
+    # 3. RAM / Swap
+    if mem_data["ram_used_perc"] >= 95.0:
+        criticals.append(f"RAM utilisation critical: {mem_data['ram_used_perc']:.1f}%")
+    elif mem_data["ram_used_perc"] >= 88.0:
+        warnings.append(f"RAM utilisation high: {mem_data['ram_used_perc']:.1f}%")
+        
+    if mem_data["swap_total"] > 0 and mem_data["swap_used_perc"] >= 90.0:
+        warnings.append(f"Swap utilisation high: {mem_data['swap_used_perc']:.1f}% ({format_bytes(mem_data['swap_used'])} used)")
+        
+    # 4. Disks
+    for d in disk_data:
+        mount = d["mount"]
+        pct = d["used_perc"]
+        if pct >= 92.0:
+            criticals.append(f"Disk storage critical on '{mount}': {pct:.1f}% used ({format_bytes(d['avail'])} remaining)")
+        elif pct >= 82.0:
+            warnings.append(f"Disk storage warning on '{mount}': {pct:.1f}% used ({format_bytes(d['avail'])} remaining)")
+            
+    # 5. Containers
+    if cont_counts["unhealthy"] > 0:
+        criticals.append(f"{cont_counts['unhealthy']} Docker container(s) reported UNHEALTHY")
+        
+    # 6. Systemd
+    if failed_units:
+        criticals.append(f"Failed systemd unit(s) detected: {', '.join(failed_units)}")
+        
+    # 7. Backup & Mounts
+    if not backup_data["backup_mount_ok"]:
+        criticals.append("Backup drive (/mnt/backup) is NOT mounted!")
+    if not backup_data["media_mount_ok"]:
+        warnings.append("Media drive (/mnt/media) is NOT mounted!")
+        
+    # 8. Security Updates & Reboot
+    if update_data["security_updates"] > 0:
+        warnings.append(f"{update_data['security_updates']} pending security update(s) available")
+    if update_data["reboot_required"]:
+        warnings.append("System restart required to apply pending updates")
+        
+    if criticals:
+        overall_status = "CRITICAL"
+    elif warnings:
+        overall_status = "WARNING"
+    else:
+        overall_status = "OK"
+        
+    return {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "hostname": socket.gethostname(),
+        "overall_status": overall_status,
+        "warnings": warnings,
+        "criticals": criticals,
+        "load": load_data,
+        "cpu": cpu_data,
+        "temperatures": temp_data,
+        "memory": mem_data,
+        "disks": disk_data,
+        "docker": {
+            "counts": cont_counts,
+            "containers": containers
+        },
+        "processes": top_procs,
+        "failed_units": failed_units,
+        "network": net_data,
+        "backups": backup_data,
+        "logins": login_data,
+        "updates": update_data
+    }
+
+# --- Rendering Methods ---
+
+def print_full_report(data: Dict[str, Any]):
+    term_width = min(shutil.get_terminal_size((90, 24)).columns, 110)
+    sep_line = "─" * term_width
+    double_sep = "═" * term_width
+    
+    # 1. Header Banner
+    print(f"{Colours.BOLD}{Colours.CYAN}╔{double_sep[2:]}╗{Colours.RESET}")
+    title = f" 🛡️  HOME SERVER HEALTH MONITOR  •  {data['hostname']} (192.168.1.100) "
+    padding_left = (term_width - len(title)) // 2
+    padding_right = term_width - len(title) - padding_left
+    print(f"{Colours.BOLD}{Colours.CYAN}║{Colours.RESET}{' ' * padding_left}{Colours.BOLD}{Colours.BRIGHT_WHITE}{title}{Colours.RESET}{' ' * padding_right}{Colours.BOLD}{Colours.CYAN}║{Colours.RESET}")
+    
+    sub = f" Timestamp: {data['timestamp']}  •  Uptime: {data['load']['uptime_str']} "
+    p_left = (term_width - len(sub)) // 2
+    p_right = term_width - len(sub) - p_left
+    print(f"{Colours.BOLD}{Colours.CYAN}║{Colours.RESET}{' ' * p_left}{Colours.DIM}{sub}{Colours.RESET}{' ' * p_right}{Colours.BOLD}{Colours.CYAN}║{Colours.RESET}")
+    print(f"{Colours.BOLD}{Colours.CYAN}╚{double_sep[2:]}╝{Colours.RESET}")
+    
+    # 2. Overall Status Banner
+    status = data["overall_status"]
+    if status == "OK":
+        badge = f"{Colours.BG_GREEN}{Colours.BRIGHT_WHITE}{Colours.BOLD}  ✔ ALL SYSTEMS OPERATIONAL  {Colours.RESET}"
+        msg = f"{Colours.BRIGHT_GREEN}All hardware metrics, filesystems, and Docker containers are healthy.{Colours.RESET}"
+    elif status == "WARNING":
+        badge = f"{Colours.BG_YELLOW}{Colours.BLACK}{Colours.BOLD}  ⚠ ATTENTION REQUIRED  {Colours.RESET}"
+        msg = f"{Colours.BRIGHT_YELLOW}{len(data['warnings'])} non-critical item(s) to review.{Colours.RESET}"
+    else:
+        badge = f"{Colours.BG_RED}{Colours.BRIGHT_WHITE}{Colours.BOLD}  ✖ CRITICAL ALERTS  {Colours.RESET}"
+        msg = f"{Colours.BRIGHT_RED}{len(data['criticals'])} critical issue(s) require immediate action!{Colours.RESET}"
+        
+    print(f"\n{badge}  {msg}")
+    
+    if data["criticals"] or data["warnings"]:
+        for c in data["criticals"]:
+            print(f"  {Colours.BRIGHT_RED}• [CRITICAL]{Colours.RESET} {c}")
+        for w in data["warnings"]:
+            print(f"  {Colours.BRIGHT_YELLOW}• [WARNING]{Colours.RESET}  {w}")
+
+    # 3. Access & System Updates Section (New Feature)
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── 🔐 ACCESS & PACKAGE UPDATES {sep_line[32:]}{Colours.RESET}")
+    logins = data["logins"]
+    updates = data["updates"]
+    
+    # Format Last Login
+    if logins["last_previous_login"]:
+        p = logins["last_previous_login"]
+        dur_str = f" ({p['duration']})" if p['duration'] != "N/A" else ""
+        last_login_str = f"{Colours.BOLD}{p['user']}{Colours.RESET} from {Colours.BRIGHT_CYAN}{p['host']}{Colours.RESET} on {p['start_time']}{dur_str}"
+    else:
+        last_login_str = "No recorded previous login"
+        
+    act_count = logins["active_sessions_count"]
+    act_str = f"{Colours.BRIGHT_GREEN}{act_count} active{Colours.RESET}" if act_count > 0 else "None"
+    
+    # Format Updates
+    if updates["total_updates"] == 0:
+        upd_str = f"{Colours.BRIGHT_GREEN}✔ All packages up to date{Colours.RESET}"
+    else:
+        sec_warn = f" ({Colours.BRIGHT_RED}{updates['security_updates']} security{Colours.RESET})" if updates['security_updates'] > 0 else ""
+        upd_str = f"{Colours.BRIGHT_YELLOW}{updates['total_updates']} upgradable{Colours.RESET}{sec_warn} (run {Colours.DIM}updateall{Colours.RESET})"
+        
+    if updates["reboot_required"]:
+        reboot_str = f"{Colours.BRIGHT_RED}⚠ System restart required{Colours.RESET}"
+    else:
+        reboot_str = f"{Colours.BRIGHT_GREEN}✔ Normal{Colours.RESET}"
+        
+    print(f"│ {Colours.BOLD}Last Login:{Colours.RESET}     {last_login_str}")
+    print(f"│ {Colours.BOLD}Active Sessions:{Colours.RESET} {act_str}  │ {Colours.BOLD}System Updates:{Colours.RESET} {upd_str}")
+    print(f"│ {Colours.BOLD}Reboot Status:{Colours.RESET}   {reboot_str}")
+
+    # 4. CPU & Thermals Section
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── 🖥️  CPU & THERMAL VITALS {sep_line[28:]}{Colours.RESET}")
+    cpu = data["cpu"]
+    load = data["load"]
+    temps = data["temperatures"]
+    
+    cpu_bar = progress_bar(cpu["usage_perc"], width=18, warn_thresh=70.0, crit_thresh=85.0)
+    load_bar = progress_bar(load["load_perc_1m"], width=18, warn_thresh=90.0, crit_thresh=120.0)
+    
+    pkg_temp = f"{temps['cpu_package_temp']:.1f}°C" if temps['cpu_package_temp'] else "N/A"
+    temp_col = Colours.BRIGHT_GREEN
+    if temps['cpu_package_temp']:
+        if temps['cpu_package_temp'] >= 80: temp_col = Colours.BRIGHT_RED
+        elif temps['cpu_package_temp'] >= 65: temp_col = Colours.BRIGHT_YELLOW
+        
+    nvme_temp = f"{temps['nvme_temp']:.1f}°C" if temps['nvme_temp'] else "N/A"
+    fan_str = f"{int(temps['fan_rpm'])} RPM" if temps['fan_rpm'] else "N/A"
+    if temps['fan_rpm'] and temps['fan_max']:
+        fan_pct = (temps['fan_rpm'] / temps['fan_max']) * 100
+        fan_str += f" ({fan_pct:.0f}%)"
+
+    core_summary = "N/A"
+    if temps["core_temps"]:
+        min_t = min(temps["core_temps"])
+        max_t = max(temps["core_temps"])
+        avg_t = sum(temps["core_temps"]) / len(temps["core_temps"])
+        core_summary = f"{min_t:.0f}°C - {max_t:.0f}°C (avg {avg_t:.1f}°C)"
+
+    print(f"│ {Colours.BOLD}Processor:{Colours.RESET} {cpu['model']} ({cpu['threads']} threads, {cpu['cores']} cores)")
+    print(f"│ {Colours.BOLD}CPU Usage:{Colours.RESET} {cpu_bar}    │ {Colours.BOLD}Package Temp:{Colours.RESET} {temp_col}{pkg_temp}{Colours.RESET} ({core_summary})")
+    print(f"│ {Colours.BOLD}Load Avg:{Colours.RESET}  {load['load_1m']:.2f}, {load['load_5m']:.2f}, {load['load_15m']:.2f} (1/5/15m)  │ {Colours.BOLD}NVMe SSD Temp:{Colours.RESET} {nvme_temp}")
+    print(f"│ {Colours.BOLD}Load (1m):{Colours.RESET} {load_bar}    │ {Colours.BOLD}Chassis Fan:{Colours.RESET}  {fan_str}")
+
+    # 5. Memory & Swap Section
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── 🧠 MEMORY & SWAP {sep_line[21:]}{Colours.RESET}")
+    mem = data["memory"]
+    ram_bar = progress_bar(mem["ram_used_perc"], width=22, warn_thresh=80.0, crit_thresh=92.0)
+    swap_bar = progress_bar(mem["swap_used_perc"], width=22, warn_thresh=80.0, crit_thresh=90.0)
+    
+    print(f"│ {Colours.BOLD}RAM Usage: {Colours.RESET} {ram_bar}  ({format_bytes(mem['ram_used'])} / {format_bytes(mem['ram_total'])})")
+    print(f"│   └─ Available: {Colours.BRIGHT_GREEN}{format_bytes(mem['ram_avail'])}{Colours.RESET}  •  Free: {format_bytes(mem['ram_free'])}  •  Cache/Buffers: {format_bytes(mem['ram_cached'])}")
+    print(f"│ {Colours.BOLD}Swap Usage:{Colours.RESET} {swap_bar}  ({format_bytes(mem['swap_used'])} / {format_bytes(mem['swap_total'])})")
+
+    # 6. Storage Section
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── 💾 STORAGE & FILESYSTEMS {sep_line[29:]}{Colours.RESET}")
+    print(f"│ {Colours.DIM}{'Mount Point':<18} {'Type':<7} {'Total':<10} {'Used':<10} {'Avail':<10} {'Usage Bar':<28} {'Status'}{Colours.RESET}")
+    print(f"│ {'─'*18} {'─'*7} {'─'*10} {'─'*10} {'─'*10} {'─'*28} {'─'*8}")
+    for d in data["disks"]:
+        d_bar = progress_bar(d["used_perc"], width=14, warn_thresh=80.0, crit_thresh=90.0)
+        d_status = "OK"
+        if d["used_perc"] >= 90.0: d_status = "CRIT"
+        elif d["used_perc"] >= 80.0: d_status = "WARN"
+        badge_str = status_badge(d_status)
+        
+        print(f"│ {Colours.BOLD}{d['mount']:<18}{Colours.RESET} {d['type']:<7} {format_bytes(d['total']):<10} {format_bytes(d['used']):<10} {format_bytes(d['avail']):<10} {d_bar:<28} {badge_str}")
+
+    # 7. Docker Containers Section
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── 🐳 DOCKER CONTAINERS {sep_line[25:]}{Colours.RESET}")
+    d_cnt = data["docker"]["counts"]
+    print(f"│ {Colours.BOLD}Overview:{Colours.RESET} Total: {Colours.BOLD}{d_cnt['total']}{Colours.RESET}  •  Running: {Colours.BRIGHT_GREEN}{d_cnt['running']}{Colours.RESET}  •  Stopped/Exited: {Colours.BRIGHT_YELLOW}{d_cnt['exited']}{Colours.RESET}  •  Unhealthy: {Colours.BRIGHT_RED if d_cnt['unhealthy'] else Colours.BRIGHT_GREEN}{d_cnt['unhealthy']}{Colours.RESET}")
+    print(f"│")
+    print(f"│ {Colours.DIM}{'Container Name':<28} {'State / Health':<20} {'CPU %':<8} {'Memory':<14} {'Ports / Endpoints'}{Colours.RESET}")
+    print(f"│ {'─'*28} {'─'*20} {'─'*8} {'─'*14} {'─'*25}")
+    for c in data["docker"]["containers"]:
+        if c["health"] == "healthy":
+            health_tag = f"{Colours.BRIGHT_GREEN}● Up (healthy){Colours.RESET}"
+        elif c["health"] == "unhealthy":
+            health_tag = f"{Colours.BRIGHT_RED}✖ Unhealthy{Colours.RESET}"
+        elif c["health"] == "starting":
+            health_tag = f"{Colours.BRIGHT_YELLOW}◌ Starting{Colours.RESET}"
+        elif c["state"] == "running":
+            health_tag = f"{Colours.BRIGHT_GREEN}● Running{Colours.RESET}"
+        else:
+            health_tag = f"{Colours.BRIGHT_BLACK}○ Exited{Colours.RESET}"
+            
+        mem_str = c["mem_usage"].split("/")[0].strip() if "/" in c["mem_usage"] else c["mem_usage"]
+        if c["mem_perc"] != "-" and c["mem_perc"] != "0.0%":
+            mem_str += f" ({c['mem_perc']})"
+
+        name_display = c['name']
+        if len(name_display) > 27:
+            name_display = name_display[:25] + ".."
+            
+        print(f"│ {Colours.BOLD}{name_display:<28}{Colours.RESET} {health_tag:<29} {c['cpu_perc']:<8} {mem_str:<14} {c['ports']}")
+
+    # 8. Top Processes Section
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── ⚙️  TOP PROCESS CONSUMERS {sep_line[29:]}{Colours.RESET}")
+    top_cpu = data["processes"]["cpu"]
+    top_mem = data["processes"]["mem"]
+    
+    print(f"│ {Colours.BOLD}Top CPU Consumers:{Colours.RESET}")
+    for p in top_cpu[:4]:
+        print(f"│   PID {p['pid']:<6} {p['user']:<9} CPU: {Colours.BRIGHT_YELLOW}{p['cpu']:>5}%{Colours.RESET}  MEM: {p['mem']:>4}%  {p['command']}")
+    print(f"│ {Colours.BOLD}Top Memory Consumers:{Colours.RESET}")
+    for p in top_mem[:4]:
+        print(f"│   PID {p['pid']:<6} {p['user']:<9} CPU: {p['cpu']:>5}%  MEM: {Colours.BRIGHT_YELLOW}{p['mem']:>4}%{Colours.RESET}  {p['command']}")
+
+    # 9. Network, Backups & Services Section
+    print(f"\n{Colours.BOLD}{Colours.BRIGHT_CYAN}┌─── 🛡️  NETWORK & BACKUP INTEGRITY {sep_line[35:]}{Colours.RESET}")
+    net = data["network"]
+    bk = data["backups"]
+    
+    net_badge = status_badge("OK", "Connected") if net["internet_connected"] else status_badge("CRIT", "Offline")
+    bk_mount_badge = status_badge("OK", "Mounted") if bk["backup_mount_ok"] else status_badge("CRIT", "Unmounted")
+    media_badge = status_badge("OK", "Mounted") if bk["media_mount_ok"] else status_badge("WARN", "Unmounted")
+    sysd_badge = status_badge("OK", "All Clean") if not data["failed_units"] else status_badge("CRIT", f"{len(data['failed_units'])} Failed")
+    
+    rx_str = format_bytes(net["rx_bytes"])
+    tx_str = format_bytes(net["tx_bytes"])
+    
+    print(f"│ {Colours.BOLD}Local IP:{Colours.RESET}       {net['local_ip']} ({net['interface']})  •  Gateway: {net['gateway']}  •  Internet: {net_badge}")
+    print(f"│ {Colours.BOLD}Interface I/O:{Colours.RESET}  RX: {rx_str}  •  TX: {tx_str}")
+    print(f"│ {Colours.BOLD}Backup Storage:{Colours.RESET} /mnt/backup: {bk_mount_badge}  •  /mnt/media: {media_badge}")
+    print(f"│ {Colours.BOLD}Systemd Units:{Colours.RESET}  {sysd_badge}")
+    if bk["recent_mc_backup"] != "Unknown":
+        mc_badge = status_badge("OK") if bk["recent_mc_backup_ok"] else status_badge("WARN")
+        print(f"│ {Colours.BOLD}Minecraft BK:{Colours.RESET}   {mc_badge} {bk['recent_mc_backup']}")
+    print(f"└{sep_line[1:]}\n")
+
+def print_summary_report(data: Dict[str, Any]):
+    print(f"\n{Colours.BOLD}{Colours.CYAN}--- Server Health Summary: {data['hostname']} ({data['timestamp']}) ---{Colours.RESET}")
+    status = data["overall_status"]
+    if status == "OK":
+        print(f"Status: {Colours.BRIGHT_GREEN}{Colours.BOLD}✔ HEALTHY{Colours.RESET} (All checks passed)")
+    elif status == "WARNING":
+        print(f"Status: {Colours.BRIGHT_YELLOW}{Colours.BOLD}⚠ ATTENTION REQUIRED{Colours.RESET} ({len(data['warnings'])} non-critical item(s))")
+    else:
+        print(f"Status: {Colours.BRIGHT_RED}{Colours.BOLD}✖ CRITICAL{Colours.RESET} ({len(data['criticals'])} issue(s))")
+
+    logins = data["logins"]
+    updates = data["updates"]
+    cpu = data["cpu"]
+    mem = data["memory"]
+    temp = data["temperatures"]
+    docker = data["docker"]["counts"]
+
+    # Last login & updates
+    if logins["last_previous_login"]:
+        p = logins["last_previous_login"]
+        dur = f" ({p['duration']})" if p['duration'] != "N/A" else ""
+        print(f"Last Login: {p['user']} from {p['host']} on {p['start_time']}{dur}")
+    
+    if updates["total_updates"] > 0:
+        sec = f" ({updates['security_updates']} security)" if updates['security_updates'] > 0 else ""
+        print(f"Updates: {updates['total_updates']} upgradable{sec}")
+    else:
+        print(f"Updates: System up to date")
+
+    pkg_temp = f"{temp['cpu_package_temp']:.1f}°C" if temp['cpu_package_temp'] else "N/A"
+    print(f"CPU: {cpu['usage_perc']:.1f}% | Load: {data['load']['load_1m']:.2f} | Temp: {pkg_temp}")
+    print(f"RAM: {mem['ram_used_perc']:.1f}% ({format_bytes(mem['ram_used'])} / {format_bytes(mem['ram_total'])}) | Swap: {mem['swap_used_perc']:.1f}%")
+    print(f"Containers: {docker['running']} running / {docker['total']} total (Unhealthy: {docker['unhealthy']})")
+    
+    for d in data["disks"]:
+        if d["mount"] == "/":
+            print(f"Root Disk (/): {d['used_perc']:.1f}% used ({format_bytes(d['avail'])} free)")
+            break
+
+    if data["criticals"]:
+        print(f"\n{Colours.BRIGHT_RED}Critical Issues:{Colours.RESET}")
+        for c in data["criticals"]:
+            print(f"  • {c}")
+    if data["warnings"]:
+        print(f"\n{Colours.BRIGHT_YELLOW}Warnings / Notices:{Colours.RESET}")
+        for w in data["warnings"]:
+            print(f"  • {w}")
+    print(f"\n{Colours.DIM}Tip: Run 'health' for full dashboard or 'health-watch' for live vitals.{Colours.RESET}\n")
+
+
+def print_docker_only(data: Dict[str, Any]):
+    print(f"\n{Colours.BOLD}{Colours.CYAN}🐳 Docker Containers ({data['docker']['counts']['running']}/{data['docker']['counts']['total']} running){Colours.RESET}")
+    print(f"{'Container Name':<28} {'State / Health':<20} {'CPU %':<8} {'Memory':<14} {'Ports / Endpoints'}")
+    print(f"{'─'*28} {'─'*20} {'─'*8} {'─'*14} {'─'*25}")
+    for c in data["docker"]["containers"]:
+        if c["health"] == "healthy":
+            health_tag = f"{Colours.BRIGHT_GREEN}● Up (healthy){Colours.RESET}"
+        elif c["health"] == "unhealthy":
+            health_tag = f"{Colours.BRIGHT_RED}✖ Unhealthy{Colours.RESET}"
+        elif c["state"] == "running":
+            health_tag = f"{Colours.BRIGHT_GREEN}● Running{Colours.RESET}"
+        else:
+            health_tag = f"{Colours.BRIGHT_BLACK}○ Exited{Colours.RESET}"
+            
+        mem_str = c["mem_usage"].split("/")[0].strip() if "/" in c["mem_usage"] else c["mem_usage"]
+        if c["mem_perc"] != "-" and c["mem_perc"] != "0.0%":
+            mem_str += f" ({c['mem_perc']})"
+            
+        name_display = c['name']
+        if len(name_display) > 27:
+            name_display = name_display[:25] + ".."
+            
+        print(f"{name_display:<28} {health_tag:<29} {c['cpu_perc']:<8} {mem_str:<14} {c['ports']}")
+    print()
+
+def print_warnings_only(data: Dict[str, Any]) -> int:
+    if not data["criticals"] and not data["warnings"]:
+        return 0
+        
+    print(f"[{data['timestamp']}] Server Health Alert for {data['hostname']}:")
+    for c in data["criticals"]:
+        print(f"  [CRITICAL] {c}")
+    for w in data["warnings"]:
+        print(f"  [WARNING]  {w}")
+        
+    return 2 if data["criticals"] else 1
+
+# --- Main Entry Point ---
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Comprehensive Home Server Health & Vitals Monitor",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Usage Examples:
+  health                    # Run full health inspection
+  health -s, --summary      # Compact snapshot summary
+  health -d, --docker       # Docker containers inspection
+  health -w 2, --watch 2    # Live watch loop every 2 seconds
+  health -j, --json         # JSON output for scripting / monitoring
+  health -q, --warnings     # Quiet mode (only outputs when alerts exist)
+  health --check            # Returns non-zero exit code on warnings/criticals
+"""
+    )
+    parser.add_argument("-s", "--summary", action="store_true", help="Print concise summary report")
+    parser.add_argument("-d", "--docker", action="store_true", help="Print Docker container vitals and ports only")
+    parser.add_argument("-j", "--json", action="store_true", help="Output metrics as structured JSON")
+    parser.add_argument("-q", "--warnings-only", "--quiet", action="store_true", help="Only output if warnings or critical issues are found")
+    parser.add_argument("-w", "--watch", nargs="?", const=3, type=int, metavar="SECONDS", help="Continuously refresh health monitor (default: 3s)")
+    parser.add_argument("--check", action="store_true", help="Exit with code 1 (warning) or 2 (critical) if alerts exist")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colour output")
+    
+    args = parser.parse_args()
+    
+    if args.no_color or not sys.stdout.isatty():
+        if not args.watch:
+            disable_colours()
+            
+    # Watch loop mode
+    if args.watch is not None:
+        interval = max(1, args.watch)
+        try:
+            while True:
+                data = evaluate_health()
+                os.system("clear")
+                if args.summary:
+                    print_summary_report(data)
+                elif args.docker:
+                    print_docker_only(data)
+                else:
+                    print_full_report(data)
+                print(f"{Colours.DIM}Refreshing every {interval}s... Press Ctrl+C to exit.{Colours.RESET}")
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            print("\nExiting watch mode.")
+            sys.exit(0)
+
+    # Single evaluation
+    data = evaluate_health()
+    
+    if args.json:
+        print(json.dumps(data, indent=2))
+        sys.exit(2 if data["criticals"] else (1 if data["warnings"] else 0))
+        
+    if args.warnings_only:
+        exit_code = print_warnings_only(data)
+        sys.exit(exit_code)
+        
+    if args.summary:
+        print_summary_report(data)
+    elif args.docker:
+        print_docker_only(data)
+    else:
+        print_full_report(data)
+        
+    if args.check:
+        sys.exit(2 if data["criticals"] else (1 if data["warnings"] else 0))
+    else:
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()

@@ -4,8 +4,8 @@ A daily health check for a home server that reports to Telegram. If the server i
 you get a short summary. If something is critical, an LLM (via OpenRouter) reads the health
 report and relevant logs and tells you what's wrong and how to fix it.
 
-It wraps an existing `server-health` script that outputs JSON (see
-[Health command contract](#health-command-contract)). It uses only Python, pydantic and
+It wraps the `server-health` script in [`bin/`](bin/server-health), which can also be
+swapped for any command that meets the [health command contract](#health-command-contract). It uses only Python, pydantic and
 httpx; there is no agent framework.
 
 ## What it sends
@@ -51,6 +51,8 @@ CPU: 18.5% | Load: 0.58 | Temp: 52.0°C
 4. Sends the message to Telegram as plain text, split if it exceeds 4096 characters.
 
 ```
+bin/
+  server-health standalone health script (stdlib only): dashboard, --summary, --json
 server_agent/
   __main__.py   orchestration and top-level error reporting
   config.py     settings from .env (pydantic-settings)
@@ -83,7 +85,7 @@ Fill in `.env`:
 | `OPENROUTER_MODEL` | `google/gemini-2.5-flash` | Must be a model that supports structured outputs |
 | `TELEGRAM_BOT_TOKEN` | required | Message [@BotFather](https://t.me/BotFather) and send `/newbot` |
 | `TELEGRAM_CHAT_ID` | required | Send the bot a message, then read `chat.id` from `https://api.telegram.org/bot<TOKEN>/getUpdates` |
-| `SERVER_HEALTH_CMD` | `/home/jp-admin/bin/server-health` | Path to your health command |
+| `SERVER_HEALTH_CMD` | `bin/server-health` | Path to your health command |
 
 Test it:
 
@@ -103,6 +105,22 @@ minimal `PATH`:
 
 The user running the job needs permission to run `docker logs` (for example, membership of
 the `docker` group).
+
+## server-health
+
+`bin/server-health` also works on its own. It uses only the standard library and needs
+`docker`, `systemctl` and `sensors` for the relevant sections.
+
+```bash
+bin/server-health              # full dashboard
+bin/server-health --summary    # short summary, e.g. on login
+bin/server-health --json       # what the agent reads
+bin/server-health --watch 3    # live refresh
+```
+
+To use it from anywhere, symlink it onto your `PATH`, e.g.
+`ln -s "$PWD/bin/server-health" ~/bin/server-health`. Some checks are specific to this
+server: the `/mnt/backup` and `/mnt/media` mounts, and the Minecraft backup log path.
 
 ## Health command contract
 
