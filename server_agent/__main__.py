@@ -33,6 +33,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Print the message instead of sending it")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # httpx logs request URLs at INFO, which would put the bot token in agent.log
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     settings = Settings()
     try:
