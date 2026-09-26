@@ -1,11 +1,13 @@
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from server_agent import __main__ as agent
 from server_agent import health, llm, messages
 from server_agent.models import Diagnosis, HealthReport, Problem
+from server_agent import telegram
 from server_agent.telegram import split_message
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "ok.json").read_text())
@@ -72,6 +74,25 @@ def test_critical_still_reports_when_llm_fails(monkeypatch, settings):
     monkeypatch.setattr(llm, "diagnose", boom)
     text = agent.build_message(settings)
     assert "Backup drive not mounted" in text and "LLM diagnosis failed" in text
+
+
+def test_critical_still_reports_when_full_report_times_out(monkeypatch, settings):
+    stub_health(monkeypatch, make_report("CRITICAL", criticals=["Backup drive not mounted"]))
+
+    def timeout(cmd):
+        raise health.subprocess.TimeoutExpired(cmd, 120)
+
+    monkeypatch.setattr(health, "get_full_report", timeout)
+    text = agent.build_message(settings)
+    assert "Backup drive not mounted" in text and "LLM diagnosis failed" in text
+
+
+def test_telegram_error_hides_token(monkeypatch):
+    request = httpx.Request("POST", "https://api.telegram.org/botSECRET/sendMessage")
+    monkeypatch.setattr(telegram.httpx, "post", lambda *a, **k: httpx.Response(400, text="chat not found", request=request))
+    with pytest.raises(RuntimeError) as e:
+        telegram.send_message("SECRET", "1", "hi")
+    assert "SECRET" not in str(e.value) and "chat not found" in str(e.value)
 
 
 def test_invalid_json_raises():

@@ -16,9 +16,9 @@ def build_message(settings: Settings) -> str:
     if report.overall_status != "CRITICAL":
         return messages.summary_message(report)
 
-    full_report = health.get_full_report(settings.server_health_cmd)
-    context = health.gather_context(report)
     try:
+        full_report = health.get_full_report(settings.server_health_cmd)
+        context = health.gather_context(report)
         diagnosis = llm.diagnose(
             settings.openrouter_api_key.get_secret_value(), settings.openrouter_model, report, raw_json, full_report, context
         )

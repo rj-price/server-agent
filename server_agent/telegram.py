@@ -22,4 +22,6 @@ def send_message(bot_token: str, chat_id: str, text: str) -> None:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     for chunk in split_message(text):
         response = httpx.post(url, json={"chat_id": chat_id, "text": chunk}, timeout=30)
-        response.raise_for_status()
+        if response.is_error:
+            # raise_for_status() would put the URL, and so the token, in the traceback
+            raise RuntimeError(f"Telegram returned {response.status_code}: {response.text[:500]}")
