@@ -496,31 +496,251 @@ def get_network_info() -> Dict[str, Any]:
         "internet_connected": internet_ok
     }
 
+# --- Backup checks ---
+# The Minecraft log lives alongside the archives, so it follows BACKUP_DIR in
+# ~/bin/mc_backup.sh. It is NOT in $HOME: pointing at /home/jp-admin/backup_log.log
+# is what made this check silently report "Unknown" while backups were fine.
+MC_BACKUP_LOG = "/mnt/media/minecraft-backups/backup_log.log"
+# Source of truth for which instances are still backed up. Retired instances keep
+# their final archive in the log for ever (OneBlock, retired 2026-12-05), so
+# checking every name in the log reports a permanent false alarm.
+MC_BACKUP_SCRIPT = "/home/jp-admin/bin/mc_backup.sh"
+# Second-drive jobs (~/bin/kopia_backup2.sh) bracket each run with
+# "=== <iso-timestamp> <job> start|done".
+KOPIA2_LOG = "/home/jp-admin/logs/kopia_backup2.log"
+# Staleness thresholds, in hours. Each allows one missed run plus slack.
+MC_STALE_HOURS = 36          # nightly, 04:00
+MIRROR_STALE_HOURS = 51      # nightly, 03:00
+MEDIA_STALE_HOURS = 219      # weekly, Sunday 01:00
+KOPIA_SOURCE_STALE_HOURS = 51
+# A source with fewer than this many snapshots is treated as a one-off import
+# rather than a schedule, so it is reported but never alerted on. Without it a
+# single stray source nags every day, and a nagging check gets switched off.
+KOPIA_SCHEDULED_MIN_SNAPSHOTS = 3
+
+
+def _tail_text(path: str, max_bytes: int = 131072) -> str:
+    """Read the last max_bytes of a file. The Kopia log is tens of MB."""
+    with open(path, "rb") as f:
+        try:
+            f.seek(0, os.SEEK_END)
+            # Seek back from the end for a big file, or to the start for a small
+            # one. Without the else the position stays at EOF and read() is empty.
+            if f.tell() > max_bytes:
+                f.seek(-max_bytes, os.SEEK_END)
+            else:
+                f.seek(0)
+        except OSError:
+            f.seek(0)
+        return f.read().decode("utf-8", errors="replace")
+
+
+def _hours_since(when: datetime) -> float:
+    return (datetime.now() - when).total_seconds() / 3600.0
+
+
+def _median_interval_hours(times: List[datetime]) -> Optional[float]:
+    """Median gap between consecutive timestamps, or None if too few to tell."""
+    if len(times) < 3:
+        return None
+    gaps = sorted(
+        (times[i + 1] - times[i]).total_seconds() / 3600.0
+        for i in range(len(times) - 1)
+    )
+    mid = len(gaps) // 2
+    if len(gaps) % 2:
+        return gaps[mid]
+    return (gaps[mid - 1] + gaps[mid]) / 2
+
+
+def _get_mc_live_instances() -> Optional[List[str]]:
+    """Instance names from the INSTANCES array in mc_backup.sh, or None."""
+    try:
+        with open(MC_BACKUP_SCRIPT, "r") as f:
+            script = f.read()
+    except Exception:
+        return None
+    block = re.search(r"^INSTANCES=\((.*?)^\)", script, re.MULTILINE | re.DOTALL)
+    if not block:
+        return None
+    names = re.findall(r'"([^":]+):[^"]*"', block.group(1))
+    return names or None
+
+
+def _get_mc_backup() -> Dict[str, Any]:
+    """Newest Minecraft archive per instance, from the backup log."""
+    out: Dict[str, Any] = {"ok": False, "detail": "Unknown", "age_hours": None, "archives": []}
+    if not os.path.exists(MC_BACKUP_LOG):
+        out["detail"] = f"No backup log at {MC_BACKUP_LOG}"
+        return out
+    try:
+        text = _tail_text(MC_BACKUP_LOG)
+    except Exception as exc:
+        out["detail"] = f"Could not read backup log: {exc}"
+        return out
+
+    # mc_backup.sh writes "Backup successful: <name>_backup_YYYY-MM-DD_HHMM.tar.gz",
+    # and a "(with warnings: files changed during read)" variant on a soft failure.
+    newest: Dict[str, Dict[str, Any]] = {}
+    failures: List[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if "Backup successful" in line:
+            m = re.search(r"(([A-Za-z0-9._-]+)_backup_(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})\.tar\.gz)", line)
+            if not m:
+                continue
+            filename, instance, day, hh, mm = m.groups()
+            try:
+                when = datetime.strptime(f"{day} {hh}:{mm}", "%Y-%m-%d %H:%M")
+            except ValueError:
+                continue
+            prev = newest.get(instance)
+            if prev is None or when > prev["when"]:
+                newest[instance] = {
+                    "when": when,
+                    "archive": filename,
+                    "warned": "with warnings" in line,
+                }
+        elif "ERROR: Backup failed" in line:
+            failures.append(line)
+
+    live = _get_mc_live_instances()
+    out["live_instances"] = live
+    if live:
+        retired = sorted(set(newest) - set(live))
+        if retired:
+            out["retired_instances"] = retired
+        newest = {k: v for k, v in newest.items() if k in live}
+        missing_entirely = [name for name in live if name not in newest]
+        if missing_entirely:
+            out["detail"] = (
+                f"No backup in the recent log for: {', '.join(sorted(missing_entirely))}"
+            )
+            return out
+
+    if not newest:
+        out["detail"] = failures[-1] if failures else "No successful backup in the recent log"
+        return out
+
+    oldest_instance = min(newest.items(), key=lambda kv: kv[1]["when"])
+    age = _hours_since(oldest_instance[1]["when"])
+    out["archives"] = [
+        {
+            "instance": name,
+            "archive": info["archive"],
+            "when": info["when"].strftime("%Y-%m-%d %H:%M"),
+            "age_hours": round(_hours_since(info["when"]), 1),
+            "warnings": info["warned"],
+            "present": os.path.exists(os.path.join(os.path.dirname(MC_BACKUP_LOG), info["archive"])),
+        }
+        for name, info in sorted(newest.items())
+    ]
+    out["age_hours"] = round(age, 1)
+    out["ok"] = age <= MC_STALE_HOURS and not any(a["warnings"] for a in out["archives"])
+    missing = [a["archive"] for a in out["archives"] if not a["present"]]
+    if missing:
+        out["ok"] = False
+        out["detail"] = f"Logged as backed up but missing from disk: {', '.join(missing)}"
+    else:
+        newest_str = ", ".join(f"{a['instance']} {a['when']}" for a in out["archives"])
+        out["detail"] = newest_str if out["ok"] else f"Oldest instance backup is {age:.0f}h old ({newest_str})"
+    return out
+
+
+def _get_kopia_jobs() -> Dict[str, Any]:
+    """Last completed run of each second-drive job, from its log markers."""
+    jobs: Dict[str, Any] = {}
+    if not os.path.exists(KOPIA2_LOG):
+        return jobs
+    try:
+        text = _tail_text(KOPIA2_LOG)
+    except Exception:
+        return jobs
+    thresholds = {"mirror": MIRROR_STALE_HOURS, "media": MEDIA_STALE_HOURS}
+    for match in re.finditer(r"^=== (\S+) (mirror|media) done$", text, re.MULTILINE):
+        stamp, job = match.groups()
+        try:
+            when = datetime.fromisoformat(stamp).replace(tzinfo=None)
+        except ValueError:
+            continue
+        prev = jobs.get(job)
+        if prev is None or when > prev["_when"]:
+            jobs[job] = {"_when": when}
+    for job, info in jobs.items():
+        age = _hours_since(info.pop("_when"))
+        info["age_hours"] = round(age, 1)
+        info["ok"] = age <= thresholds.get(job, KOPIA_SOURCE_STALE_HOURS)
+    return jobs
+
+
+def _get_kopia_sources() -> Dict[str, Any]:
+    """Newest snapshot per source in the main Kopia repository."""
+    result: Dict[str, Any] = {"available": False, "sources": [], "error": None}
+    try:
+        proc = subprocess.run(
+            ["docker", "exec", "kopia", "kopia", "snapshot", "list", "--all", "--json"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception as exc:
+        result["error"] = str(exc)
+        return result
+    if proc.returncode != 0:
+        result["error"] = (proc.stderr or "kopia snapshot list failed").strip().splitlines()[-1][:200]
+        return result
+    try:
+        snapshots = json.loads(proc.stdout)
+    except Exception as exc:
+        result["error"] = f"Could not parse kopia output: {exc}"
+        return result
+
+    by_source: Dict[str, List[datetime]] = {}
+    for snap in snapshots:
+        path = (snap.get("source") or {}).get("path")
+        start = (snap.get("startTime") or "")[:19]
+        if not path or not start:
+            continue
+        try:
+            when = datetime.fromisoformat(start)
+        except ValueError:
+            continue
+        by_source.setdefault(path, []).append(when)
+
+    result["available"] = True
+    for path, times in sorted(by_source.items()):
+        times.sort()
+        age = _hours_since(times[-1])
+        scheduled = len(times) >= KOPIA_SCHEDULED_MIN_SNAPSHOTS
+        # Infer each source's cadence from its own history rather than assuming
+        # one schedule for all of them: Kopia's retention keeps daily, weekly and
+        # monthly snapshots, and sources here are genuinely on different policies.
+        expected = _median_interval_hours(times[-10:])
+        threshold = max(expected * 2.5, KOPIA_SOURCE_STALE_HOURS) if expected else KOPIA_SOURCE_STALE_HOURS
+        result["sources"].append({
+            "path": path,
+            "snapshots": len(times),
+            "last": times[-1].strftime("%Y-%m-%d %H:%M"),
+            "age_hours": round(age, 1),
+            "expected_interval_hours": round(expected, 1) if expected else None,
+            "stale_after_hours": round(threshold, 1),
+            "scheduled": scheduled,
+            # One-off sources are reported but never alerted on.
+            "ok": (age <= threshold) if scheduled else True,
+        })
+    return result
+
+
 def get_backup_status() -> Dict[str, Any]:
-    status = {
+    status: Dict[str, Any] = {
         "backup_mount_ok": os.path.ismount("/mnt/backup"),
         "media_mount_ok": os.path.ismount("/mnt/media"),
-        "recent_mc_backup": "Unknown",
-        "recent_mc_backup_ok": False
+        "backup2_mount_ok": os.path.ismount("/mnt/backup2"),
+        "minecraft": _get_mc_backup(),
+        "kopia_jobs": _get_kopia_jobs(),
+        "kopia_repo": _get_kopia_sources(),
     }
-    
-    log_file = "/home/jp-admin/backup_log.log"
-    if os.path.exists(log_file):
-        try:
-            with open(log_file, "r") as f:
-                lines = f.readlines()[-15:]
-                for line in reversed(lines):
-                    if "Backup successful:" in line:
-                        status["recent_mc_backup"] = line.strip().replace("Backup successful: ", "")
-                        status["recent_mc_backup_ok"] = True
-                        break
-                    elif "ERROR: Backup failed" in line:
-                        status["recent_mc_backup"] = line.strip()
-                        status["recent_mc_backup_ok"] = False
-                        break
-        except Exception:
-            pass
-            
+    # Kept for compatibility with anything reading the old keys.
+    status["recent_mc_backup"] = status["minecraft"]["detail"]
+    status["recent_mc_backup_ok"] = status["minecraft"]["ok"]
     return status
 
 def get_login_info() -> Dict[str, Any]:
@@ -679,7 +899,37 @@ def evaluate_health() -> Dict[str, Any]:
         criticals.append("Backup drive (/mnt/backup) is NOT mounted!")
     if not backup_data["media_mount_ok"]:
         warnings.append("Media drive (/mnt/media) is NOT mounted!")
-        
+    if not backup_data["backup2_mount_ok"]:
+        criticals.append("Second backup drive (/mnt/backup2) is NOT mounted!")
+
+    # 7b. Backups actually running, not just their drives being present
+    mc = backup_data["minecraft"]
+    if not mc["ok"]:
+        warnings.append(f"Minecraft backup: {mc['detail']}")
+
+    for job, info in sorted(backup_data["kopia_jobs"].items()):
+        if not info["ok"]:
+            warnings.append(
+                f"Kopia '{job}' job to /mnt/backup2 last completed {info['age_hours']:.0f}h ago"
+            )
+    for job in ("mirror", "media"):
+        if job not in backup_data["kopia_jobs"]:
+            warnings.append(f"Kopia '{job}' job has no completed run in the recent log")
+
+    repo = backup_data["kopia_repo"]
+    if not repo["available"]:
+        warnings.append(f"Could not read the Kopia repository: {repo['error']}")
+    else:
+        scheduled = [s for s in repo["sources"] if s["scheduled"]]
+        if not scheduled:
+            criticals.append("Kopia repository holds no scheduled snapshot source!")
+        for src in scheduled:
+            if not src["ok"]:
+                warnings.append(
+                    f"Kopia snapshot of {src['path']} is {src['age_hours'] / 24:.1f} days old "
+                    f"(last {src['last']})"
+                )
+
     # 8. Security Updates & Reboot
     if update_data["security_updates"] > 0:
         warnings.append(f"{update_data['security_updates']} pending security update(s) available")
@@ -893,6 +1143,7 @@ def print_full_report(data: Dict[str, Any]):
     net_badge = status_badge("OK", "Connected") if net["internet_connected"] else status_badge("CRIT", "Offline")
     bk_mount_badge = status_badge("OK", "Mounted") if bk["backup_mount_ok"] else status_badge("CRIT", "Unmounted")
     media_badge = status_badge("OK", "Mounted") if bk["media_mount_ok"] else status_badge("WARN", "Unmounted")
+    bk2_badge = status_badge("OK", "Mounted") if bk["backup2_mount_ok"] else status_badge("CRIT", "Unmounted")
     sysd_badge = status_badge("OK", "All Clean") if not data["failed_units"] else status_badge("CRIT", f"{len(data['failed_units'])} Failed")
     
     rx_str = format_bytes(net["rx_bytes"])
@@ -900,11 +1151,36 @@ def print_full_report(data: Dict[str, Any]):
     
     print(f"│ {Colours.BOLD}Local IP:{Colours.RESET}       {net['local_ip']} ({net['interface']})  •  Gateway: {net['gateway']}  •  Internet: {net_badge}")
     print(f"│ {Colours.BOLD}Interface I/O:{Colours.RESET}  RX: {rx_str}  •  TX: {tx_str}")
-    print(f"│ {Colours.BOLD}Backup Storage:{Colours.RESET} /mnt/backup: {bk_mount_badge}  •  /mnt/media: {media_badge}")
+    print(f"│ {Colours.BOLD}Backup Storage:{Colours.RESET} /mnt/backup: {bk_mount_badge}  •  /mnt/media: {media_badge}  •  /mnt/backup2: {bk2_badge}")
     print(f"│ {Colours.BOLD}Systemd Units:{Colours.RESET}  {sysd_badge}")
-    if bk["recent_mc_backup"] != "Unknown":
-        mc_badge = status_badge("OK") if bk["recent_mc_backup_ok"] else status_badge("WARN")
-        print(f"│ {Colours.BOLD}Minecraft BK:{Colours.RESET}   {mc_badge} {bk['recent_mc_backup']}")
+
+    mc = bk["minecraft"]
+    mc_badge = status_badge("OK") if mc["ok"] else status_badge("WARN")
+    print(f"│ {Colours.BOLD}Minecraft BK:{Colours.RESET}   {mc_badge} {mc['detail']}")
+
+    jobs = bk["kopia_jobs"]
+    if jobs:
+        parts = []
+        for job, info in sorted(jobs.items()):
+            badge = status_badge("OK") if info["ok"] else status_badge("WARN")
+            parts.append(f"{job} {badge} {info['age_hours']:.0f}h ago")
+        print(f"│ {Colours.BOLD}Kopia Jobs:{Colours.RESET}     {'  •  '.join(parts)}")
+
+    repo = bk["kopia_repo"]
+    if repo["available"]:
+        for src in repo["sources"]:
+            if src["scheduled"]:
+                badge = status_badge("OK") if src["ok"] else status_badge("WARN")
+                note = f"{src['snapshots']} snapshots"
+            else:
+                badge = status_badge("INFO")
+                note = f"{src['snapshots']} snapshot, one-off"
+            print(
+                f"│ {Colours.BOLD}Kopia Snapshot:{Colours.RESET} {badge} {src['path']:<22} "
+                f"last {src['last']} ({src['age_hours'] / 24:.1f}d, {note})"
+            )
+    elif repo["error"]:
+        print(f"│ {Colours.BOLD}Kopia Snapshot:{Colours.RESET} {status_badge('WARN')} {repo['error']}")
     print(f"└{sep_line[1:]}\n")
 
 def print_summary_report(data: Dict[str, Any]):

@@ -28,7 +28,10 @@ to diagnose critical problems.
 - **LLM only for criticals:** warnings such as pending updates or a required reboot are
   reported as-is.
 - **Model:** `google/gemini-2.5-flash`, which can be overridden with `OPENROUTER_MODEL`.
-- **No new checks:** Twingate and Kopia snapshot status are out of scope for now.
+- **No new checks:** Twingate status is out of scope. Kopia *was* out of scope too, until a
+  2026-12-22 audit found the backup section had been reporting `OK` for months while checking
+  nothing: it read a Minecraft log at a path that no longer existed and never looked at Kopia at
+  all. Backup state is now checked properly (see "Backup checks" in `bin/server-health`).
 - **Parse the JSON, not the text:** `--json` exposes the same data as `--summary`, so pydantic
   validates real data instead of scraped text.
 
