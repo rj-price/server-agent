@@ -82,7 +82,7 @@ Fill in `.env`:
 | Variable | Default | Notes |
 |---|---|---|
 | `OPENROUTER_API_KEY` | required | |
-| `OPENROUTER_MODEL` | `google/gemini-2.5-flash` | Must be a model that supports structured outputs |
+| `OPENROUTER_MODEL` | `google/gemini-3.8-flash` | Must be a model that supports structured outputs |
 | `TELEGRAM_BOT_TOKEN` | required | Message [@BotFather](https://t.me/BotFather) and send `/newbot` |
 | `TELEGRAM_CHAT_ID` | required | Send the bot a message, then read `chat.id` from `https://api.telegram.org/bot<TOKEN>/getUpdates` |
 | `SERVER_HEALTH_CMD` | `bin/server-health` | Path to your health command |

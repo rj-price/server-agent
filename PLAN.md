@@ -27,7 +27,7 @@ to diagnose critical problems.
   commands. It doesn't get tools and doesn't loop.
 - **LLM only for criticals:** warnings such as pending updates or a required reboot are
   reported as-is.
-- **Model:** `google/gemini-2.5-flash`, which can be overridden with `OPENROUTER_MODEL`.
+- **Model:** `google/gemini-3.8-flash`, which can be overridden with `OPENROUTER_MODEL`.
 - **No new checks:** Twingate status is out of scope. Kopia *was* out of scope too, until a
   2026-12-22 audit found the backup section had been reporting `OK` for months while checking
   nothing: it read a Minecraft log at a path that no longer existed and never looked at Kopia at
@@ -54,7 +54,7 @@ tests/          fixtures and unit tests for parsing, routing and formatting
 | Variable | Notes |
 |---|---|
 | `OPENROUTER_API_KEY` | Same key as research_gaps |
-| `OPENROUTER_MODEL` | Default `google/gemini-2.5-flash` |
+| `OPENROUTER_MODEL` | Default `google/gemini-3.8-flash` |
 | `TELEGRAM_BOT_TOKEN` | From @BotFather `/newbot` |
 | `TELEGRAM_CHAT_ID` | Message the bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` |
 | `SERVER_HEALTH_CMD` | Default `bin/server-health` in the repo |
