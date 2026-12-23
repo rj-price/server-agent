@@ -192,6 +192,24 @@ def test_kopia_jobs_takes_the_newest_run(tmp_path, monkeypatch):
     assert sh._get_kopia_jobs()["mirror"]["age_hours"] == pytest.approx(5, abs=0.2)
 
 
+def test_kopia_jobs_finds_a_weekly_run_buried_by_later_output(tmp_path, monkeypatch):
+    """Regression: only the last 128 KB was read, so by midweek the nightly
+    mirror output had pushed Sunday's media marker out of view and a good backup
+    was reported as having no completed run."""
+    media, mirror = _stamp(76), _stamp(2)
+    log = tmp_path / "kopia_backup2.log"
+    log.write_text(
+        f"=== {media.isoformat()} media done\n"
+        f"=== {mirror.isoformat()} mirror start\n"
+        + "\r  Copied 1 blobs (132 KB)" * 20000
+        + f"\n=== {mirror.isoformat()} mirror done\n"
+    )
+    monkeypatch.setattr(sh, "KOPIA2_LOG", str(log))
+    jobs = sh._get_kopia_jobs()
+    assert jobs["media"]["ok"] is True
+    assert jobs["mirror"]["ok"] is True
+
+
 def test_kopia_jobs_ignores_a_run_that_only_started(tmp_path, monkeypatch):
     log = tmp_path / "kopia_backup2.log"
     log.write_text(f"=== {_stamp(2).isoformat()} mirror start\n")

@@ -520,7 +520,7 @@ KOPIA_SCHEDULED_MIN_SNAPSHOTS = 3
 
 
 def _tail_text(path: str, max_bytes: int = 131072) -> str:
-    """Read the last max_bytes of a file. The Kopia log is tens of MB."""
+    """Read the last max_bytes of a file."""
     with open(path, "rb") as f:
         try:
             f.seek(0, os.SEEK_END)
@@ -648,16 +648,25 @@ def _get_mc_backup() -> Dict[str, Any]:
 
 
 def _get_kopia_jobs() -> Dict[str, Any]:
-    """Last completed run of each second-drive job, from its log markers."""
+    """Last completed run of each second-drive job, from its log markers.
+
+    Scans the whole log rather than its tail: the weekly media marker is soon
+    buried under nightly mirror output, and a marker outside the window reads
+    the same as a job that never ran.
+    """
     jobs: Dict[str, Any] = {}
     if not os.path.exists(KOPIA2_LOG):
         return jobs
     try:
-        text = _tail_text(KOPIA2_LOG)
-    except Exception:
+        with open(KOPIA2_LOG, encoding="utf-8", errors="replace") as f:
+            markers = [line for line in f if line.startswith("=== ")]
+    except OSError:
         return jobs
     thresholds = {"mirror": MIRROR_STALE_HOURS, "media": MEDIA_STALE_HOURS}
-    for match in re.finditer(r"^=== (\S+) (mirror|media) done$", text, re.MULTILINE):
+    for line in markers:
+        match = re.match(r"=== (\S+) (mirror|media) done$", line)
+        if not match:
+            continue
         stamp, job = match.groups()
         try:
             when = datetime.fromisoformat(stamp).replace(tzinfo=None)
